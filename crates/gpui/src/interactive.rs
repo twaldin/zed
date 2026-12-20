@@ -26,6 +26,9 @@ pub struct KeyDownEvent {
     /// The keystroke that was generated.
     pub keystroke: Keystroke,
 
+    /// The backend's physical key code, if this event came from a native key.
+    pub native_key_code: Option<u32>,
+
     /// Whether the key is currently held down.
     pub is_held: bool,
 
@@ -47,6 +50,9 @@ impl KeyEvent for KeyDownEvent {}
 pub struct KeyUpEvent {
     /// The keystroke that was released.
     pub keystroke: Keystroke,
+
+    /// The backend's physical key code, if this event came from a native key.
+    pub native_key_code: Option<u32>,
 }
 
 impl Sealed for KeyUpEvent {}

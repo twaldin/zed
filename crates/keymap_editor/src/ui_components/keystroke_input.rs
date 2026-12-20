@@ -1187,11 +1187,12 @@ mod tests {
         let keystroke = Keystroke::parse("shift-f1").expect("valid keystroke");
         cx.simulate_modifiers_change(Modifiers::shift());
         cx.simulate_event(gpui::KeyDownEvent {
+            native_key_code: None,
             keystroke: keystroke.clone(),
             is_held: false,
             prefer_character_input: false,
         });
-        cx.simulate_event(gpui::KeyUpEvent { keystroke });
+        cx.simulate_event(gpui::KeyUpEvent { native_key_code: None, keystroke });
         cx.simulate_modifiers_change(Modifiers::none());
     }
 

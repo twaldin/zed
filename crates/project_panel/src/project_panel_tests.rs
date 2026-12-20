@@ -13829,6 +13829,7 @@ async fn test_file_drag_state_clears_before_window_handoff(cx: &mut TestAppConte
         cx.update_window(first_window, |_, window, cx| {
             window.dispatch_event(
                 KeyDownEvent {
+                    native_key_code: None,
                     keystroke: Keystroke::parse("down").expect("valid keystroke"),
                     is_held: false,
                     prefer_character_input: false,

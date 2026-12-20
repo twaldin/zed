@@ -2052,6 +2052,7 @@ mod test {
         let result = cx.update(|window, cx| {
             window.dispatch_event(
                 PlatformInput::KeyDown(KeyDownEvent {
+                    native_key_code: None,
                     keystroke,
                     is_held: false,
                     prefer_character_input: false,

@@ -6179,6 +6179,7 @@ impl Window {
         let keystroke = keystroke.with_simulated_ime();
         let result = self.dispatch_event(
             PlatformInput::KeyDown(KeyDownEvent {
+                native_key_code: None,
                 keystroke: keystroke.clone(),
                 is_held: false,
                 prefer_character_input: false,
@@ -7077,6 +7078,7 @@ impl Window {
 
         'replay: for replay in replays {
             let event = KeyDownEvent {
+                native_key_code: None,
                 keystroke: replay.keystroke.clone(),
                 is_held: false,
                 prefer_character_input: true,
@@ -9925,6 +9927,7 @@ mod tests {
             window.draw(cx).clear(cx);
             window.dispatch_event(
                 PlatformInput::KeyDown(KeyDownEvent {
+                    native_key_code: None,
                     keystroke: Keystroke::parse("down").expect("valid keystroke"),
                     is_held: false,
                     prefer_character_input: false,

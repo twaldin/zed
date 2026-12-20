@@ -2796,6 +2796,7 @@ mod tests {
             window
                 .dispatch_event(
                     gpui::PlatformInput::KeyDown(KeyDownEvent {
+                        native_key_code: None,
                         keystroke: altgr_a.clone(),
                         is_held: false,
                         prefer_character_input: true,
@@ -2818,6 +2819,7 @@ mod tests {
             window
                 .dispatch_event(
                     gpui::PlatformInput::KeyDown(KeyDownEvent {
+                        native_key_code: None,
                         keystroke: altgr_a,
                         is_held: false,
                         prefer_character_input: false,

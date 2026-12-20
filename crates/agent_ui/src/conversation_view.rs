@@ -7475,6 +7475,7 @@ pub(crate) mod tests {
         });
         cx.simulate_keystrokes("enter");
         cx.simulate_event(gpui::KeyUpEvent {
+            native_key_code: None,
             keystroke: gpui::Keystroke::parse("enter").expect("valid keystroke"),
         });
         cx.run_until_parked();

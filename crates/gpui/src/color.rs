@@ -747,6 +747,7 @@ pub(crate) enum BackgroundTag {
     LinearGradient = 1,
     PatternSlash = 2,
     Checkerboard = 3,
+    DotLattice = 4,
 }
 
 /// A color space for color interpolation.
@@ -773,7 +774,7 @@ impl Display for ColorSpace {
     }
 }
 
-/// A background color, which can be either a solid color or a linear gradient.
+/// A background color, gradient, or pattern.
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[repr(C)]
 pub struct Background {
@@ -804,6 +805,11 @@ impl std::fmt::Debug for Background {
                 f,
                 "Checkerboard({:?}, {})",
                 self.solid, self.gradient_angle_or_pattern_height
+            ),
+            BackgroundTag::DotLattice => write!(
+                f,
+                "DotLattice({:?}, {}, {:?})",
+                self.solid, self.gradient_angle_or_pattern_height, self.colors
             ),
         }
     }
@@ -843,6 +849,51 @@ pub fn checkerboard(color: impl Into<Hsla>, size: f32) -> Background {
         tag: BackgroundTag::Checkerboard,
         solid: color.into(),
         gradient_angle_or_pattern_height: size,
+        ..Default::default()
+    }
+}
+
+/// Creates a background with square dots two device pixels wide.
+///
+/// Full-strength dots repeat every `period` device pixels along both axes.
+/// `origin` is measured from the top left of the viewport in device pixels.
+/// Additional dots at half-period steps use `fade` times the dot's opacity.
+///
+/// The lattice is drawn only on opaque quads without borders or rounded corners.
+/// A translucent, bordered, or rounded quad uses the `board` color alone.
+/// The same fallback applies if `origin` or `period` is not finite or if
+/// `period` is below four device pixels.
+pub fn dot_lattice(
+    board: impl Into<Hsla>,
+    dot: impl Into<Hsla>,
+    period: f32,
+    origin: [f32; 2],
+    fade: f32,
+) -> Background {
+    let board = board.into();
+    let dot = dot.into();
+    if board.a < 1.0
+        || dot.is_transparent()
+        || period < 4.0
+        || !period.is_finite()
+        || !origin.iter().all(|at| at.is_finite())
+    {
+        return solid_background(board);
+    }
+    let [x, y] = origin.map(|at| at.rem_euclid(period));
+    let fade = if fade.is_nan() {
+        0.0
+    } else {
+        fade.clamp(0.0, 1.0)
+    };
+    Background {
+        tag: BackgroundTag::DotLattice,
+        solid: board,
+        gradient_angle_or_pattern_height: period,
+        colors: [
+            linear_color_stop(dot, x),
+            linear_color_stop(transparent_black().alpha(fade), y),
+        ],
         ..Default::default()
     }
 }
@@ -942,7 +993,7 @@ impl Background {
             BackgroundTag::Solid => self.solid.is_transparent(),
             BackgroundTag::LinearGradient => self.colors.iter().all(|c| c.color.is_transparent()),
             BackgroundTag::PatternSlash => self.solid.is_transparent(),
-            BackgroundTag::Checkerboard => self.solid.is_transparent(),
+            BackgroundTag::Checkerboard | BackgroundTag::DotLattice => self.solid.is_transparent(),
         }
     }
 }

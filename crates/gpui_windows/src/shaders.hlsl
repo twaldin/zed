@@ -58,6 +58,8 @@ struct Background {
     // 0u is Solid
     // 1u is LinearGradient
     // 2u is PatternSlash
+    // 3u is Checkerboard
+    // 4u is DotLattice
     uint tag;
     // 0u is sRGB color
     // 1u is Oklab color
@@ -522,7 +524,7 @@ struct QuadFragmentInput {
 
 // Opaque rectangles are drawn by the opaque pass instead of the quad pass.
 bool is_opaque_rectangle(Quad quad) {
-    return quad.background.tag == 0u
+    return (quad.background.tag == 0u || quad.background.tag == 4u)
         && quad.background.solid.a >= 1.0
         && !has_rounded_corners(quad.corner_radii)
         && !has_border(quad.border_widths);
@@ -844,16 +846,18 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
 struct OpaqueQuadFragmentInput {
     float4 position: SV_Position;
     nointerpolation float4 color: COLOR0;
+    nointerpolation float4 mark: COLOR1;
+    // Half-period (zero for a plain fill), its reciprocal, and viewport origin.
+    nointerpolation float4 lattice: TEXCOORD0;
 };
 
 OpaqueQuadFragmentInput opaque_quad_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
     uint quad_id = batch_start_index - instance_id;
     Quad quad = quads[quad_id];
 
-    OpaqueQuadFragmentInput output;
+    OpaqueQuadFragmentInput output = (OpaqueQuadFragmentInput)0;
     if (!is_opaque_rectangle(quad)) {
         output.position = CULLED_POSITION;
-        output.color = float4(0.0, 0.0, 0.0, 0.0);
         return output;
     }
 
@@ -863,11 +867,36 @@ OpaqueQuadFragmentInput opaque_quad_vertex(uint vertex_id: SV_VertexID, uint ins
     output.position = to_device_position_impl(vertex.position);
     output.position.z = quad_depth(quad_id);
     output.color = hsla_to_rgba(quad.background.solid);
+    if (quad.background.tag == 4u) {
+        float4 dot = hsla_to_rgba(quad.background.colors[0].color);
+        float spacing = quad.background.gradient_angle_or_pattern_height * 0.5;
+        output.mark = float4(lerp(output.color.rgb, dot.rgb, saturate(dot.a)),
+                             quad.background.colors[1].color.a);
+        output.lattice = float4(spacing, 1.0 / spacing,
+                                quad.background.colors[0].percentage,
+                                quad.background.colors[1].percentage);
+    }
     return output;
 }
 
 float4 opaque_quad_fragment(OpaqueQuadFragmentInput input): SV_Target {
-    return input.color;
+    [branch]
+    if (input.lattice.x == 0.0) {
+        return input.color;
+    }
+    float2 position = input.position.xy;
+    float2 origin = input.lattice.zw;
+    float2 index = floor(mad(position - origin, input.lattice.yy, float2(0.5, 0.5)));
+    precise float2 center = mad(index, input.lattice.xx, origin);
+    // At half-pixel sample centers this interval snaps the dot to the nearest
+    // pixel boundary, with ties toward positive infinity.
+    float2 offset = center - position;
+    if (any(offset < -1.0) || any(offset >= 1.0)) {
+        return input.color;
+    }
+    int odd = (int(index.x) | int(index.y)) & 1;
+    float opacity = odd != 0 ? input.mark.a : 1.0;
+    return float4(lerp(input.color.rgb, input.mark.rgb, opacity), input.color.a);
 }
 
 /*

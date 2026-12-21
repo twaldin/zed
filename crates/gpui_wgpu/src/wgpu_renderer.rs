@@ -2655,6 +2655,30 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn headless_dot_lattice_snaps_half_pixel_ties() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let mut scene = Scene::default();
+        let mut board = solid_quad(0.0, 0.0, 10.0, 8.0, gpui::blue());
+        board.background = gpui::dot_lattice(gpui::blue(), gpui::red(), 8.0, [-0.5, 0.5], 0.5);
+        scene.insert_primitive(board);
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, device_size(10, 8))?;
+        assert_pixel(&image, 0, 0, RED);
+        assert_pixel(&image, 1, 0, BLUE);
+        assert_pixel(&image, 6, 0, BLUE);
+        assert_pixel(&image, 7, 0, RED);
+        assert_pixel(&image, 8, 1, RED);
+        assert_pixel(&image, 9, 1, BLUE);
+        assert_pixel(&image, 8, 2, BLUE);
+        assert_pixel(&image, 3, 4, [128, 0, 128, 255]);
+        assert_pixel(&image, 4, 5, [128, 0, 128, 255]);
+        assert_pixel(&image, 5, 5, BLUE);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn headless_renderer_captures_each_requested_size() -> anyhow::Result<()> {
         let mut renderer = WgpuHeadlessRenderer::new()?;
         let mut scene = Scene::default();

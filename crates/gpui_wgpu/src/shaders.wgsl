@@ -141,6 +141,7 @@ struct Background {
     // 1u is LinearGradient
     // 2u is PatternSlash
     // 3u is Checkerboard
+    // 4u is DotLattice
     tag: u32,
     // 0u is sRGB color
     // 1u is Oklab color
@@ -553,7 +554,7 @@ fn quad_depth(quad_id: u32) -> f32 {
 
 // Opaque rectangles are drawn by the opaque pass instead of the quad pass.
 fn is_opaque_rectangle(quad: Quad) -> bool {
-    return quad.background.tag == 0u
+    return (quad.background.tag == 0u || quad.background.tag == 4u)
         && quad.background.solid.a >= 1.0
         && !has_rounded_corners(quad.corner_radii)
         && !has_border(quad.border_widths);
@@ -966,6 +967,9 @@ fn fmod(a: f32, b: f32) -> f32 {
 struct OpaqueQuadVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) @interpolate(flat) color: vec4<f32>,
+    @location(1) @interpolate(flat) mark: vec4<f32>,
+    // Half-period (zero for a plain fill), its reciprocal, and viewport origin.
+    @location(2) @interpolate(flat) lattice: vec4<f32>,
 }
 
 @vertex
@@ -984,12 +988,35 @@ fn vs_opaque_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     out.position = to_device_position_impl(clipped.position);
     out.position.z = quad_depth(quad_id);
     out.color = blend_color(hsla_to_rgba(quad.background.solid), 1.0);
+    if (quad.background.tag == 4u) {
+        let dot = hsla_to_rgba(quad.background.colors[0].color);
+        let spacing = quad.background.gradient_angle_or_pattern_height * 0.5;
+        out.mark = vec4<f32>(mix(out.color.rgb, dot.rgb, saturate(dot.a)),
+            quad.background.colors[1].color.a);
+        out.lattice = vec4<f32>(spacing, 1.0 / spacing,
+            quad.background.colors[0].percentage, quad.background.colors[1].percentage);
+    }
     return out;
 }
 
 @fragment
 fn fs_opaque_quad(input: OpaqueQuadVarying) -> @location(0) vec4<f32> {
-    return input.color;
+    if (input.lattice.x == 0.0) {
+        return input.color;
+    }
+    let position = input.position.xy;
+    let origin = input.lattice.zw;
+    let index = floor(fma(position - origin, vec2<f32>(input.lattice.y), vec2<f32>(0.5)));
+    let center = fma(index, vec2<f32>(input.lattice.x), origin);
+    // At half-pixel sample centers this interval snaps the dot to the nearest
+    // pixel boundary, with ties toward positive infinity.
+    let offset = center - position;
+    if (any(offset < vec2<f32>(-1.0)) || any(offset >= vec2<f32>(1.0))) {
+        return input.color;
+    }
+    let odd = (i32(index.x) | i32(index.y)) & 1;
+    let opacity = select(1.0, input.mark.a, odd != 0);
+    return vec4<f32>(mix(input.color.rgb, input.mark.rgb, opacity), input.color.a);
 }
 
 // --- shadows --- //

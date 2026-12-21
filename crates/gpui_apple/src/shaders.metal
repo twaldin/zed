@@ -71,7 +71,8 @@ float quad_depth(uint quad_id, float depth_scale) {
 
 // Opaque rectangles are drawn by the opaque pass instead of the quad pass.
 bool is_opaque_rectangle(Quad quad) {
-  return quad.background.tag == 0u && quad.background.solid.a >= 1.0 &&
+  return (quad.background.tag == 0u || quad.background.tag == 4u) &&
+         quad.background.solid.a >= 1.0 &&
          !has_rounded_corners(quad.corner_radii) &&
          !has_border(quad.border_widths);
 }
@@ -446,6 +447,9 @@ float quarter_ellipse_sdf(float2 point, float2 radii) {
 struct OpaqueQuadFragmentInput {
   float4 position [[position]];
   float4 color [[flat]];
+  float4 mark [[flat]];
+  // Half-period (zero for a plain fill), its reciprocal, and viewport origin.
+  float4 lattice [[flat]];
 };
 
 vertex OpaqueQuadFragmentInput opaque_quad_vertex(
@@ -457,23 +461,48 @@ vertex OpaqueQuadFragmentInput opaque_quad_vertex(
     constant float *depth_scale [[buffer(GlobalInputIndex_DepthScale)]]) {
   uint quad_id = *quad_count - 1u - instance_id;
   Quad quad = quads[quad_id];
+  OpaqueQuadFragmentInput output = {};
   if (!is_opaque_rectangle(quad)) {
-    return OpaqueQuadFragmentInput{CULLED_POSITION, float4(0.)};
+    output.position = CULLED_POSITION;
+    return output;
   }
 
   float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
   ClippedVertex clipped =
       clip_to_mask(unit_vertex, quad.bounds, quad.content_mask.bounds);
-  float4 device_position =
-      to_device_position_impl(clipped.position, viewport_size);
-  device_position.z = quad_depth(quad_id, *depth_scale);
-  return OpaqueQuadFragmentInput{device_position,
-                                 hsla_to_rgba(quad.background.solid)};
+  output.position = to_device_position_impl(clipped.position, viewport_size);
+  output.position.z = quad_depth(quad_id, *depth_scale);
+  output.color = hsla_to_rgba(quad.background.solid);
+  if (quad.background.tag == 4u) {
+    float4 dot = hsla_to_rgba(quad.background.colors[0].color);
+    float spacing = quad.background.gradient_angle_or_pattern_height * 0.5;
+    output.mark = float4(mix(output.color.rgb, dot.rgb, saturate(dot.a)),
+                         quad.background.colors[1].color.a);
+    output.lattice = float4(spacing, 1.0 / spacing,
+                            quad.background.colors[0].percentage,
+                            quad.background.colors[1].percentage);
+  }
+  return output;
 }
 
 fragment float4 opaque_quad_fragment(OpaqueQuadFragmentInput input
                                      [[stage_in]]) {
-  return input.color;
+  if (input.lattice.x == 0.0) {
+    return input.color;
+  }
+  float2 position = input.position.xy;
+  float2 origin = input.lattice.zw;
+  float2 index = floor(fma(position - origin, float2(input.lattice.y), float2(0.5)));
+  float2 center = fma(index, float2(input.lattice.x), origin);
+  // At half-pixel sample centers this interval snaps the dot to the nearest
+  // pixel boundary, with ties toward positive infinity.
+  float2 offset = center - position;
+  if (any(offset < float2(-1.0)) || any(offset >= float2(1.0))) {
+    return input.color;
+  }
+  int odd = (int(index.x) | int(index.y)) & 1;
+  float opacity = odd != 0 ? input.mark.a : 1.0;
+  return float4(mix(input.color.rgb, input.mark.rgb, opacity), input.color.a);
 }
 
 struct PreparedBlurredRoundedRect {

@@ -1813,6 +1813,16 @@ impl PlatformWindow for X11Window {
         }
     }
 
+    fn capture(&self, scene: &Scene) -> anyhow::Result<gpui::FrameReader> {
+        self.0
+            .state
+            .borrow_mut()
+            .renderer
+            .as_mut()
+            .context("the window is closed")?
+            .capture(scene)
+    }
+
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         self.0
             .state

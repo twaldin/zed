@@ -3261,6 +3261,13 @@ impl Window {
         self.platform_window.insets()
     }
 
+    /// Draws the current frame once more, off screen: the window as it was last drawn, whether or not
+    /// it can be seen. The returned function waits for the GPU, so call it on another thread. Only
+    /// X11 and Wayland windows can do this.
+    pub fn capture(&self) -> anyhow::Result<crate::FrameReader> {
+        self.platform_window.capture(&self.rendered_frame.scene)
+    }
+
     /// Renders the current frame's scene to a texture and returns the pixel data as an RGBA image.
     /// This does not present the frame to screen - useful for visual testing where we want
     /// to capture what would be rendered without displaying it or requiring the window to be visible.

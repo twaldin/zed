@@ -7,6 +7,7 @@ use std::{
     time::Instant,
 };
 
+use anyhow::Context as _;
 use calloop::ping::Ping;
 use collections::{FxHashMap, HashMap};
 use futures::channel::oneshot::Receiver;
@@ -2097,6 +2098,14 @@ impl PlatformWindow for WaylandWindow {
 
     fn schedule_frame(&self) {
         self.0.schedule_frame();
+    }
+
+    fn capture(&self, scene: &Scene) -> anyhow::Result<gpui::FrameReader> {
+        self.borrow_mut()
+            .renderer
+            .as_mut()
+            .context("the window is closed")?
+            .capture(scene)
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {

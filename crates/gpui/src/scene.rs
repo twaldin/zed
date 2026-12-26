@@ -8,6 +8,7 @@ use crate::{
     AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, HitboxId, Hsla,
     NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, Size, TimedTransformation,
     bounds_tree::BoundsTree,
+    painting::{Ordered, Painted, Placement, Sorted, runs_of},
 };
 use smallvec::SmallVec;
 use std::{
@@ -65,6 +66,16 @@ pub struct Scene {
     pub surfaces: Vec<PaintSurface>,
     pub native_views: Vec<PaintNativeView>,
     animations: Vec<SpriteAnimation>,
+    /// Whose primitives [`Self::finish`] puts between the others, except for their paths.
+    paintings: Vec<PlacedPainting>,
+}
+
+/// A painting that is above everything up to the order `below`, where it is not cut off by `within`.
+struct PlacedPainting {
+    painted: Rc<Painted>,
+    placement: Placement,
+    within: Bounds<ScaledPixels>,
+    below: DrawOrder,
 }
 
 #[expect(missing_docs)]
@@ -84,6 +95,7 @@ impl Scene {
         self.surfaces.clear();
         self.native_views.clear();
         self.animations.clear();
+        self.paintings.clear();
     }
 
     /// Inserts a sprite that [`Self::advance_animations`] keeps moving. The
@@ -252,6 +264,57 @@ impl Scene {
         true
     }
 
+    /// Whether the scene is only of primitives that can be painted again somewhere else.
+    pub(crate) fn can_repeat(&self) -> bool {
+        self.animations.is_empty() && self.surfaces.is_empty() && self.native_views.is_empty()
+    }
+
+    /// Inserts everything that was painted once, above all that is there where it goes. As that has its
+    /// orders already, it costs little more than the copy. This can't be part of a layer.
+    pub(crate) fn insert_painting(
+        &mut self,
+        painted: Rc<Painted>,
+        placement: Placement,
+        content_mask: ContentMask<ScaledPixels>,
+    ) {
+        debug_assert!(self.layer_stack.is_empty(), "a painting in a layer");
+        let within = content_mask.bounds;
+        let bounds = placement.whole_bounds(painted.bounds).intersect(&within);
+        if bounds.is_empty() {
+            return;
+        }
+        let below = self.primitive_bounds.insert_stack(bounds, painted.orders);
+        for path in &painted.paths {
+            let content_mask = placement.mask(path.paint.content_mask, within);
+            let bounds = placement.bounds(path.bounds);
+            if bounds.intersect(&content_mask.bounds).is_empty() {
+                continue;
+            }
+            self.paths.push(PaintedPath {
+                order: below + path.order,
+                bounds,
+                tiles: path.tiles.clone(),
+                placement: placement.after(path.placement),
+                paint: PathPaint {
+                    bounds: placement.bounds(path.paint.bounds),
+                    content_mask,
+                    ..path.paint
+                },
+            });
+        }
+        self.paintings.push(PlacedPainting {
+            painted: painted.clone(),
+            placement,
+            within,
+            below,
+        });
+        self.paint_operations.push(PaintOperation::Painting {
+            painted,
+            placement,
+            content_mask,
+        });
+    }
+
     fn push_primitive(&mut self, primitive: Primitive, order: DrawOrder) {
         match primitive {
             Primitive::Shadow(shadow) => self.shadows.push(Shadow { order, ..shadow }),
@@ -297,6 +360,11 @@ impl Scene {
                         self.insert_primitive(primitive.clone());
                     }
                 }
+                PaintOperation::Painting {
+                    painted,
+                    placement,
+                    content_mask,
+                } => self.insert_painting(painted.clone(), *placement, *content_mask),
                 PaintOperation::StartLayer => self.push_layer(),
                 PaintOperation::EndLayer => self.pop_layer(),
             }
@@ -306,19 +374,29 @@ impl Scene {
     pub fn finish(&mut self) {
         debug_assert!(self.layer_stack.is_empty(), "unbalanced scene layers");
         let keys = &mut Vec::new();
-        sort_in_place(&mut self.shadows, keys, |shadow| (shadow.order, 0));
-        sort_in_place(&mut self.quads, keys, |quad| (quad.order, 0));
+        sort_in_place(&mut self.shadows, keys, Ordered::key);
+        sort_in_place(&mut self.quads, keys, Ordered::key);
         self.paths.sort_by_key(|path| path.order);
-        sort_in_place(&mut self.underlines, keys, |underline| (underline.order, 0));
-        sort_in_place(&mut self.monochrome_sprites, keys, |sprite| {
-            (sprite.order, sprite.tile.texture_id.index)
-        });
-        sort_in_place(&mut self.subpixel_sprites, keys, |sprite| {
-            (sprite.order, sprite.tile.texture_id.index)
-        });
-        sort_in_place(&mut self.polychrome_sprites, keys, |sprite| {
-            (sprite.order, sprite.tile.texture_id.index)
-        });
+        sort_in_place(&mut self.underlines, keys, Ordered::key);
+        sort_in_place(&mut self.monochrome_sprites, keys, Ordered::key);
+        sort_in_place(&mut self.subpixel_sprites, keys, Ordered::key);
+        sort_in_place(&mut self.polychrome_sprites, keys, Ordered::key);
+        if !self.paintings.is_empty() {
+            let runs = &mut Vec::new();
+            let paintings = &self.paintings;
+            merge_paintings(&mut self.shadows, paintings, runs, |it| &it.shadows);
+            merge_paintings(&mut self.quads, paintings, runs, |it| &it.quads);
+            merge_paintings(&mut self.underlines, paintings, runs, |it| &it.underlines);
+            merge_paintings(&mut self.monochrome_sprites, paintings, runs, |it| {
+                &it.monochrome_sprites
+            });
+            merge_paintings(&mut self.subpixel_sprites, paintings, runs, |it| {
+                &it.subpixel_sprites
+            });
+            merge_paintings(&mut self.polychrome_sprites, paintings, runs, |it| {
+                &it.polychrome_sprites
+            });
+        }
         self.surfaces.sort_by_key(|surface| surface.order);
         self.native_views
             .sort_by_key(|native_view| native_view.order);
@@ -400,16 +478,14 @@ impl Scene {
 fn sort_in_place<T: Copy>(
     primitives: &mut [T],
     keys: &mut Vec<(u64, u32)>,
-    key: impl Fn(&T) -> (u32, u32),
+    key: impl Fn(&T) -> u64,
 ) {
     if primitives.is_sorted_by_key(&key) {
         return;
     }
     keys.clear();
-    keys.extend(primitives.iter().enumerate().map(|(index, primitive)| {
-        let (major, minor) = key(primitive);
-        ((major as u64) << 32 | minor as u64, index as u32)
-    }));
+    let primitives_in_place = primitives.iter().enumerate();
+    keys.extend(primitives_in_place.map(|(index, primitive)| (key(primitive), index as u32)));
     keys.sort_unstable();
 
     // `keys[target].1` is the source index for `target`. Follow each cycle of that
@@ -430,6 +506,45 @@ fn sort_in_place<T: Copy>(
             primitives[target] = primitives[source];
             target = source;
         }
+    }
+}
+
+/// Puts what `paintings` have of a list between the sorted primitives of `list`. What a painting has is
+/// sorted as well, so it takes only the order of the runs that share a place in it.
+fn merge_paintings<T: Ordered>(
+    list: &mut Vec<T>,
+    paintings: &[PlacedPainting],
+    runs: &mut Vec<(u64, u32, Range<u32>)>,
+    painted: impl Fn(&Painted) -> &Sorted<T>,
+) {
+    if paintings
+        .iter()
+        .all(|placed| painted(&placed.painted).is_empty())
+    {
+        return;
+    }
+    let others: Vec<T> = list.drain(..).collect();
+    runs.clear();
+    runs.extend(runs_of(&others).map(|(key, range)| (key, 0, range)));
+    for (index, placed) in paintings.iter().enumerate() {
+        let below = (placed.below as u64) << 32;
+        let its = painted(&placed.painted).runs.iter();
+        runs.extend(its.map(|(key, range)| (key + below, index as u32 + 1, range.clone())));
+    }
+    runs.sort_unstable_by_key(|(key, source, _)| (*key, *source));
+
+    list.reserve(runs.iter().map(|(_, _, range)| range.len()).sum());
+    for (_, source, range) in runs.drain(..) {
+        let range = range.start as usize..range.end as usize;
+        if source == 0 {
+            list.extend_from_slice(&others[range]);
+            continue;
+        }
+        let placed = &paintings[source as usize - 1];
+        let primitives = &painted(&placed.painted)[range];
+        list.extend(primitives.iter().filter_map(|primitive| {
+            primitive.placed(&placed.placement, placed.within, placed.below)
+        }));
     }
 }
 
@@ -484,6 +599,11 @@ impl PrimitiveKind {
 
 pub(crate) enum PaintOperation {
     Primitive(Primitive),
+    Painting {
+        painted: Rc<Painted>,
+        placement: Placement,
+        content_mask: ContentMask<ScaledPixels>,
+    },
     StartLayer,
     EndLayer,
 }
@@ -1250,9 +1370,11 @@ pub struct PathTile {
 #[derive(Clone, Debug)]
 #[expect(missing_docs)]
 pub struct PaintedPath {
-    order: DrawOrder,
+    pub(crate) order: DrawOrder,
     bounds: Bounds<ScaledPixels>,
     tiles: Rc<PathTiles>,
+    /// Where the tiles go. The rest is there already.
+    placement: Placement,
     paint: PathPaint,
 }
 
@@ -1279,6 +1401,7 @@ impl PaintedPath {
             order: 0,
             bounds: tiles.painted_bounds(),
             tiles: Rc::new(tiles),
+            placement: Placement::IN_PLACE,
             paint,
         }
     }
@@ -1296,10 +1419,22 @@ impl PaintedPath {
         let paint_index = paints.len() as u32;
         let curve_start = curves.len() as u32;
         paints.push(self.paint);
-        curves.extend_from_slice(self.tiles.curves());
+        let placement = self.placement;
+        curves.extend(self.tiles.curves().iter().map(|curve| PathCurve {
+            p0: placement.point(curve.p0),
+            p1: placement.point(curve.p1),
+            a: placement.vector(curve.a),
+            b: placement.vector(curve.b),
+            ..*curve
+        }));
         tiles.extend(self.tiles.tiles().iter().map(|tile| PathTile {
             paint: paint_index,
             curve_start: curve_start + tile.curve_start,
+            top_left: placement.point(tile.top_left),
+            bottom_right: placement.point(tile.bottom_right),
+            reference: placement.point(tile.reference),
+            curves_top_left: placement.point(tile.curves_top_left),
+            curves_bottom_right: placement.point(tile.curves_bottom_right),
             ..*tile
         }));
     }

@@ -8,8 +8,8 @@ use crate::subscription::SingleSubscriberSet;
 use crate::taffy::TaffyLayoutEngine;
 use crate::{
     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
-    AsyncWindowContext, AtlasTile, AvailableSpace, Background, BorderStyle, Bounds, BoxShadow,
-    Capslock, Context, Corners, CursorHideMode, CursorStyle, Decorations, DevicePixels,
+    AsyncWindowContext, AtlasKey, AtlasTile, AvailableSpace, Background, BorderStyle, Bounds,
+    BoxShadow, Capslock, Context, Corners, CursorHideMode, CursorStyle, Decorations, DevicePixels,
     DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId, Edges, Effect, Entity,
     EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId, GlyphId, GpuSpecs,
     Hsla, InputHandler, InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent,
@@ -30,6 +30,7 @@ use crate::{
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
 use crate::interactive::TouchEvent;
+use crate::painting::{Painted, Painting, Placement};
 use anyhow::{Context as _, Result, anyhow};
 use collections::{FxHashMap, FxHashSet};
 use derive_more::{Deref, DerefMut};
@@ -1226,6 +1227,15 @@ enum InputModality {
     Touch,
 }
 
+/// What [`Window::record`] uses while it paints.
+#[derive(Default)]
+struct Recording {
+    /// An empty scene, whose memory is used again.
+    scene: Scene,
+    /// The images that were painted since it began.
+    images: Option<Vec<AtlasKey>>,
+}
+
 /// Holds the state for a specific window.
 pub struct Window {
     pub(crate) handle: AnyWindowHandle,
@@ -1304,6 +1314,7 @@ pub struct Window {
     long_press_timer: Option<Task<()>>,
     long_press_capture: Option<EntityId>,
     pub(crate) refreshing: bool,
+    recording: Recording,
     pub(crate) activation_observers: SingleSubscriberSet<AnyObserver>,
     pub(crate) focus: Option<FocusId>,
     focus_enabled: bool,
@@ -2502,6 +2513,7 @@ impl Window {
             long_press_timer: None,
             long_press_capture: None,
             refreshing: false,
+            recording: Recording::default(),
             activation_observers: SingleSubscriberSet::new(),
             focus: None,
             focus_enabled: true,
@@ -5134,6 +5146,67 @@ impl Window {
         )
     }
 
+    /// Paints what `paint` paints within `bounds`, and keeps it to be painted again by
+    /// [`Self::paint_again`]. `paint` paints all of it, also what is outside of the window or of the
+    /// current content mask, and nothing that a scene cannot repeat: no cached view, native view or
+    /// surface, and nothing that animates between frames.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn record(&mut self, bounds: Bounds<Pixels>, paint: impl FnOnce(&mut Self)) -> Painting {
+        self.invalidator.debug_assert_paint();
+
+        let content_mask = self.snapped_content_mask();
+        let scene = mem::take(&mut self.recording.scene);
+        let window_scene = mem::replace(&mut self.next_frame.scene, scene);
+        let window_masks = mem::replace(&mut self.content_mask_stack, vec![ContentMask { bounds }]);
+        let window_images = self.recording.images.replace(Vec::new());
+        paint(self);
+        let images = mem::replace(&mut self.recording.images, window_images);
+        self.content_mask_stack = window_masks;
+        let mut scene = mem::replace(&mut self.next_frame.scene, window_scene);
+        debug_assert!(scene.can_repeat(), "recorded what cannot be painted again");
+
+        scene.finish();
+        let painted = Rc::new(Painted::take(
+            &mut scene,
+            self.snap_bounds(bounds),
+            images.unwrap_or_default(),
+            self.sprite_atlas.clears(),
+        ));
+        scene.clear();
+        self.recording.scene = scene;
+        self.next_frame
+            .scene
+            .insert_painting(painted.clone(), Placement::IN_PLACE, content_mask);
+        Painting(painted)
+    }
+
+    /// Paints into `bounds` what `painting` holds, scaled if they are of another size than it was
+    /// recorded in. Returns whether it did (see [`Self::can_paint_again`]).
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_again(&mut self, painting: &Painting, bounds: Bounds<Pixels>) -> bool {
+        self.invalidator.debug_assert_paint();
+
+        if !self.can_paint_again(painting) {
+            return false;
+        }
+        let placement = Placement::between(painting.0.bounds, self.snap_bounds(bounds));
+        let content_mask = self.snapped_content_mask();
+        self.next_frame
+            .scene
+            .insert_painting(painting.0.clone(), placement, content_mask);
+        true
+    }
+
+    /// Whether everything that `painting` shows is still there. It is not after the GPU was lost, or one
+    /// of its images was dropped.
+    pub fn can_paint_again(&self, painting: &Painting) -> bool {
+        let Painted { images, clears, .. } = &*painting.0;
+        *clears == self.sprite_atlas.clears()
+            && images.iter().all(|image| self.sprite_atlas.contains(image))
+    }
+
     /// Paint one or more quads into the scene for the next frame at the current stacking context.
     /// Quads are colored rectangular regions with an optional background, border, and corner radius.
     /// see [`fill`], [`outline`], and [`quad`] to construct this type.
@@ -5601,6 +5674,9 @@ impl Window {
             image_id: data.id,
             frame_index,
         };
+        if let Some(images) = &mut self.recording.images {
+            images.push(params.clone().into());
+        }
 
         let tile = self
             .sprite_atlas

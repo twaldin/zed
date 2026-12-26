@@ -1896,11 +1896,9 @@ pub trait PlatformAtlas {
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>>;
     fn remove(&self, key: &AtlasKey);
-
-    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
-    fn contains(&self, _key: &AtlasKey) -> bool {
-        false
-    }
+    fn contains(&self, key: &AtlasKey) -> bool;
+    /// How often it lost all of its tiles.
+    fn clears(&self) -> usize;
 }
 
 #[doc(hidden)]
@@ -1918,6 +1916,7 @@ pub trait AtlasBackend {
 #[doc(hidden)]
 pub struct AtlasState<Backend> {
     tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
+    clears: usize,
     pub backend: Backend,
 }
 
@@ -1925,6 +1924,7 @@ impl<Backend> AtlasState<Backend> {
     pub fn new(backend: Backend) -> Self {
         Self {
             tiles_by_key: FxHashMap::default(),
+            clears: 0,
             backend,
         }
     }
@@ -1933,8 +1933,13 @@ impl<Backend> AtlasState<Backend> {
         self.tiles_by_key.contains_key(key)
     }
 
+    pub fn clears(&self) -> usize {
+        self.clears
+    }
+
     pub fn clear(&mut self, reset_backend: impl FnOnce(&mut Backend)) {
         self.tiles_by_key.clear();
+        self.clears += 1;
         reset_backend(&mut self.backend);
     }
 }
@@ -2027,9 +2032,12 @@ impl PlatformAtlas for HeadlessAtlas {
         self.0.lock().remove(key);
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     fn contains(&self, key: &AtlasKey) -> bool {
         self.0.lock().contains(key)
+    }
+
+    fn clears(&self) -> usize {
+        self.0.lock().clears()
     }
 }
 

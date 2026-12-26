@@ -218,8 +218,11 @@ where
             Some(max_key) if max_key.kind <= max_shared_kind => max_key.ordering,
             Some(max_key) => max_key.ordering + 1,
         };
-        let key = Key { ordering, kind };
+        self.insert_key(new_bounds, Key { ordering, kind });
+        ordering
+    }
 
+    fn insert_key(&mut self, new_bounds: NodeBounds<U>, key: Key) {
         // Insert the new leaf
         let new_leaf_idx = self.insert_leaf(new_bounds, key);
 
@@ -229,8 +232,21 @@ where
             Some(old_idx) if self.nodes[old_idx].max_key < key => Some(new_leaf_idx),
             some => some,
         };
+    }
 
-        ordering
+    /// Inserts bounds that hold a stack of `orders` orderings of their own, and returns the ordering
+    /// that those start after. All of them are above the bounds that intersect with the new bounds,
+    /// and what is inserted later over the new bounds is above all of them.
+    pub fn insert_stack(&mut self, new_bounds: Bounds<U>, orders: u32) -> u32 {
+        let new_bounds = NodeBounds::from_bounds(&new_bounds);
+        let below = self.find_max_key(&new_bounds).map_or(0, |key| key.ordering);
+        let key = Key {
+            ordering: below + orders,
+            // Nothing is drawn after this kind, so nothing shares the ordering.
+            kind: PrimitiveKind::NativeView,
+        };
+        self.insert_key(new_bounds, key);
+        below
     }
 
     /// Finds the maximum key among all bounds that intersect with the query.

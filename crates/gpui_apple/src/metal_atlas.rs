@@ -58,6 +58,14 @@ impl PlatformAtlas for MetalAtlas {
     fn remove(&self, key: &AtlasKey) {
         self.0.lock().remove(key);
     }
+
+    fn contains(&self, key: &AtlasKey) -> bool {
+        self.0.lock().contains(key)
+    }
+
+    fn clears(&self) -> usize {
+        self.0.lock().clears()
+    }
 }
 
 impl AtlasBackend for MetalAtlasTextures {

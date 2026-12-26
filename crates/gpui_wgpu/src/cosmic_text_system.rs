@@ -16,8 +16,12 @@ use parking_lot::RwLock;
 use smallvec::SmallVec;
 use std::{borrow::Cow, ops::Range, sync::Arc};
 use swash::{
-    scale::{Render, ScaleContext, Source, StrikeWith},
-    zeno::{Format, Vector},
+    scale::{
+        Render, ScaleContext, Source, StrikeWith,
+        image::{Content, Image},
+        outline::Outline,
+    },
+    zeno::{Format, Mask, Origin, Scratch, Vector},
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -46,11 +50,18 @@ struct LoadedFontKey {
     font: FontKey,
 }
 
+/// About 2 MB of them.
+const MAX_HINTED_OUTLINES: usize = 1024;
+
 struct CosmicTextSystemState {
     font_system: FontSystem,
     scratch: ShapeBuffer,
     swash_scale_context: ScaleContext,
-    pending_glyph_images: HashMap<RenderGlyphParams, swash::scale::image::Image>,
+    pending_glyph_images: HashMap<RenderGlyphParams, Image>,
+    /// The outlines of the glyphs that were drawn last, by their font and their size in pixels. Hinting
+    /// takes most of the time of a glyph, and is the same for each place in a pixel that it is drawn at.
+    hinted_outlines: HashMap<(FontId, GlyphId, u32), Outline>,
+    raster_scratch: Scratch,
     /// Contains all already loaded fonts, including all faces. Indexed by `FontId`.
     loaded_fonts: Vec<LoadedFont>,
     loaded_font_ids_by_key: HashMap<LoadedFontKey, FontId>,
@@ -135,6 +146,8 @@ impl CosmicTextSystem {
             font_system,
             scratch: ShapeBuffer::default(),
             swash_scale_context: ScaleContext::new(),
+            hinted_outlines: HashMap::default(),
+            raster_scratch: Scratch::new(),
             pending_glyph_images: HashMap::default(),
             loaded_fonts: Vec::new(),
             loaded_font_ids_by_key: HashMap::default(),
@@ -154,6 +167,8 @@ impl CosmicTextSystem {
             font_system,
             scratch: ShapeBuffer::default(),
             swash_scale_context: ScaleContext::new(),
+            hinted_outlines: HashMap::default(),
+            raster_scratch: Scratch::new(),
             pending_glyph_images: HashMap::default(),
             loaded_fonts: Vec::new(),
             loaded_font_ids_by_key: HashMap::default(),
@@ -490,14 +505,14 @@ impl CosmicTextSystemState {
         };
         let bitmap_size = glyph_bounds.size;
         match image.content {
-            swash::scale::image::Content::Color | swash::scale::image::Content::SubpixelMask => {
+            Content::Color | Content::SubpixelMask => {
                 // Convert from RGBA to BGRA.
                 for pixel in image.data.chunks_exact_mut(4) {
                     pixel.swap(0, 2);
                 }
                 Ok((bitmap_size, image.data))
             }
-            swash::scale::image::Content::Mask => {
+            Content::Mask => {
                 if params.subpixel_rendering {
                     // We must always return RGBA data when subpixel rendering is requested.
                     let expanded = image.data.iter().flat_map(|&a| [a, a, a, a]).collect();
@@ -509,10 +524,7 @@ impl CosmicTextSystemState {
         }
     }
 
-    fn render_glyph_image(
-        &mut self,
-        params: &RenderGlyphParams,
-    ) -> Result<swash::scale::image::Image> {
+    fn render_glyph_image(&mut self, params: &RenderGlyphParams) -> Result<Image> {
         let loaded_font = &self.loaded_fonts[params.font_id.0];
         let font_ref = loaded_font.font.as_swash();
         let pixel_size = f32::from(params.font_size);
@@ -522,12 +534,42 @@ impl CosmicTextSystemState {
             params.subpixel_variant.y as f32 / SUBPIXEL_VARIANTS_Y as f32 / params.scale_factor,
         );
 
+        let size = pixel_size * params.scale_factor;
+        let format = if params.subpixel_rendering {
+            // There seems to be a bug in Swash where the B and R values are swapped.
+            Format::subpixel_bgra()
+        } else {
+            Format::Alpha
+        };
+
+        let outline_key = (params.font_id, params.glyph_id, size.to_bits());
+        if !params.is_emoji
+            && let Some(outline) = self.hinted_outlines.get(&outline_key)
+        {
+            let scratch = &mut self.raster_scratch;
+            return Ok(render_outline(outline, format, subpixel_offset, scratch));
+        }
+
+        let glyph_id: u16 = params.glyph_id.0.try_into()?;
         let mut scaler = self
             .swash_scale_context
             .builder(font_ref)
-            .size(pixel_size * params.scale_factor)
+            .size(size)
             .hint(true)
             .build();
+
+        if !params.is_emoji
+            && !scaler.has_bitmaps()
+            && let Some(outline) = scaler.scale_outline(glyph_id)
+        {
+            let scratch = &mut self.raster_scratch;
+            let image = render_outline(&outline, format, subpixel_offset, scratch);
+            if self.hinted_outlines.len() >= MAX_HINTED_OUTLINES {
+                self.hinted_outlines.clear();
+            }
+            self.hinted_outlines.insert(outline_key, outline);
+            return Ok(image);
+        }
 
         let sources: &[Source] = if params.is_emoji {
             &[
@@ -539,18 +581,9 @@ impl CosmicTextSystemState {
             &[Source::Bitmap(StrikeWith::ExactSize), Source::Outline]
         };
 
-        let mut renderer = Render::new(sources);
-        if params.subpixel_rendering {
-            // There seems to be a bug in Swash where the B and R values are swapped.
-            renderer
-                .format(Format::subpixel_bgra())
-                .offset(subpixel_offset);
-        } else {
-            renderer.format(Format::Alpha).offset(subpixel_offset);
-        }
-
-        let glyph_id: u16 = params.glyph_id.0.try_into()?;
-        renderer
+        Render::new(sources)
+            .format(format)
+            .offset(subpixel_offset)
             .render(&mut scaler, glyph_id)
             .with_context(|| format!("unable to render glyph via swash for {params:?}"))
     }
@@ -1206,6 +1239,32 @@ fn check_is_known_emoji_font(postscript_name: &str) -> bool {
     postscript_name == "NotoColorEmoji"
 }
 
+/// What [`Render`] makes of an outline.
+fn render_outline(
+    outline: &Outline,
+    format: Format,
+    offset: Vector,
+    scratch: &mut Scratch,
+) -> Image {
+    let mut image = Image::new();
+    image.placement = Mask::with_scratch(outline.path(), scratch)
+        .format(format)
+        .origin(Origin::BottomLeft)
+        .offset(offset)
+        .render_offset(offset)
+        .inspect(|format, width, height| {
+            image.data.resize(format.buffer_size(width, height), 0);
+        })
+        .render_into(&mut image.data, None);
+    image.source = Source::Outline;
+    image.content = if format == Format::Alpha {
+        Content::Mask
+    } else {
+        Content::SubpixelMask
+    };
+    image
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1235,6 +1294,66 @@ mod tests {
             Cow::Borrowed(include_bytes!("../../../assets/fonts/lilex/Lilex-Bold.ttf")),
         ])?;
         assert_eq!(text_system.all_font_names(), ["IBM Plex Sans", "Lilex"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_hinted_outline_is_drawn_as_swash_draws_the_glyph() -> Result<()> {
+        let system = CosmicTextSystem::new_without_system_fonts("Lilex");
+        system.add_fonts(vec![Cow::Borrowed(include_bytes!(
+            "../../../assets/fonts/lilex/Lilex-Regular.ttf"
+        ))])?;
+        let font_id = system.font_id(&gpui::font("Lilex"))?;
+        for (font_size, char, variant, subpixel_rendering) in itertools::iproduct!(
+            [7.3, 13., 26.],
+            "ag&Wi ".chars(),
+            0..SUBPIXEL_VARIANTS_X,
+            [false, true]
+        ) {
+            let glyph_id = system.glyph_for_char(font_id, char).context("no glyph")?;
+            let params = RenderGlyphParams {
+                font_id,
+                glyph_id,
+                font_size: gpui::px(font_size),
+                subpixel_variant: point(variant, 0),
+                scale_factor: 1.,
+                is_emoji: false,
+                subpixel_rendering,
+                dilation: 0,
+            };
+            let mut state = system.0.write();
+            // The first time without the outline, and then from it.
+            let images = [
+                state.render_glyph_image(&params)?,
+                state.render_glyph_image(&params)?,
+            ];
+            let font = state.loaded_fonts[font_id.0].font.clone();
+            let mut context = ScaleContext::new();
+            let mut scaler = context
+                .builder(font.as_swash())
+                .size(font_size)
+                .hint(true)
+                .build();
+            let format = if subpixel_rendering {
+                Format::subpixel_bgra()
+            } else {
+                Format::Alpha
+            };
+            let expected = Render::new(&[Source::Outline])
+                .format(format)
+                .offset(Vector::new(variant as f32 / SUBPIXEL_VARIANTS_X as f32, 0.))
+                .render(&mut scaler, glyph_id.0 as u16)
+                .context("no image")?;
+            let place = |image: &Image| {
+                let place = image.placement;
+                (place.left, place.top, place.width, place.height)
+            };
+            for image in images {
+                assert_eq!(image.data, expected.data, "{params:?}");
+                assert_eq!(place(&image), place(&expected), "{params:?}");
+                assert_eq!(image.content, expected.content, "{params:?}");
+            }
+        }
         Ok(())
     }
 

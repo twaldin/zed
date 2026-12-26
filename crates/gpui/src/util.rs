@@ -125,20 +125,21 @@ pub(crate) fn atomic_incr_if_not_zero(counter: &AtomicUsize) -> usize {
     }
 }
 
-/// Rounds to the nearest integer with 0.5 ties toward zero.
+/// Rounds to the nearest integer with 0.5 ties down, also below zero, so that what moves by whole
+/// numbers past the window's top or left edge is rounded there as everywhere else.
 #[inline]
-pub(crate) fn round_half_toward_zero(value: f32) -> f32 {
-    (value.abs() - 0.5).ceil().copysign(value)
+pub(crate) fn round_half_down(value: f32) -> f32 {
+    (value - 0.5).ceil()
 }
 
 #[inline]
-pub(crate) fn round_half_toward_zero_f64(value: f64) -> f64 {
-    (value.abs() - 0.5).ceil().copysign(value)
+pub(crate) fn round_half_down_f64(value: f64) -> f64 {
+    (value - 0.5).ceil()
 }
 
 #[inline]
 pub(crate) fn round_to_device_pixel(logical: f32, scale_factor: f32) -> f32 {
-    round_half_toward_zero(logical * scale_factor)
+    round_half_down(logical * scale_factor)
 }
 
 #[inline]
@@ -167,25 +168,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_round_half_toward_zero() {
-        // Midpoint ties go toward zero
-        assert_eq!(round_half_toward_zero(0.5), 0.0);
-        assert_eq!(round_half_toward_zero(1.5), 1.0);
-        assert_eq!(round_half_toward_zero(2.5), 2.0);
-        assert_eq!(round_half_toward_zero(-0.5), 0.0);
-        assert_eq!(round_half_toward_zero(-1.5), -1.0);
-        assert_eq!(round_half_toward_zero(-2.5), -2.0);
+    fn test_round_half_down() {
+        // Midpoint ties go down
+        assert_eq!(round_half_down(0.5), 0.0);
+        assert_eq!(round_half_down(1.5), 1.0);
+        assert_eq!(round_half_down(2.5), 2.0);
+        assert_eq!(round_half_down(-0.5), -1.0);
+        assert_eq!(round_half_down(-1.5), -2.0);
+        assert_eq!(round_half_down(-2.5), -3.0);
 
         // Non-midpoint values round to nearest
-        assert_eq!(round_half_toward_zero(1.5001), 2.0);
-        assert_eq!(round_half_toward_zero(1.4999), 1.0);
-        assert_eq!(round_half_toward_zero(-1.5001), -2.0);
-        assert_eq!(round_half_toward_zero(-1.4999), -1.0);
+        assert_eq!(round_half_down(1.5001), 2.0);
+        assert_eq!(round_half_down(1.4999), 1.0);
+        assert_eq!(round_half_down(-1.5001), -2.0);
+        assert_eq!(round_half_down(-1.4999), -1.0);
 
         // Integers are unchanged
-        assert_eq!(round_half_toward_zero(0.0), 0.0);
-        assert_eq!(round_half_toward_zero(3.0), 3.0);
-        assert_eq!(round_half_toward_zero(-3.0), -3.0);
+        assert_eq!(round_half_down(0.0), 0.0);
+        assert_eq!(round_half_down(3.0), 3.0);
+        assert_eq!(round_half_down(-3.0), -3.0);
     }
 
     #[test]
@@ -217,12 +218,12 @@ mod tests {
     }
 
     #[test]
-    fn test_round_half_toward_zero_f64() {
-        assert_eq!(round_half_toward_zero_f64(0.5), 0.0);
-        assert_eq!(round_half_toward_zero_f64(-0.5), 0.0);
-        assert_eq!(round_half_toward_zero_f64(1.5), 1.0);
-        assert_eq!(round_half_toward_zero_f64(-1.5), -1.0);
-        assert_eq!(round_half_toward_zero_f64(2.5001), 3.0);
+    fn test_round_half_down_f64() {
+        assert_eq!(round_half_down_f64(0.5), 0.0);
+        assert_eq!(round_half_down_f64(-0.5), -1.0);
+        assert_eq!(round_half_down_f64(1.5), 1.0);
+        assert_eq!(round_half_down_f64(-1.5), -2.0);
+        assert_eq!(round_half_down_f64(2.5001), 3.0);
     }
 
     #[gpui::test]

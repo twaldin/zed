@@ -2963,6 +2963,10 @@ impl Interactivity {
                     .cloned()
             });
             let current_view = window.current_view();
+            // What is painted now: an element can come under a pointer that rests.
+            if let Some(hover_state) = &hover_state {
+                hover_state.borrow_mut().element = hitbox.is_hovered(window);
+            }
 
             window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
                 let hovered = hitbox.is_hovered(window);
@@ -2985,6 +2989,9 @@ impl Interactivity {
                     .and_then(|element| element.hover_state.as_ref())
                     .cloned();
                 let current_view = window.current_view();
+                if let Some(hover_state) = &hover_state {
+                    hover_state.borrow_mut().group = group_hitbox_id.is_hovered(window);
+                }
 
                 window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
                     let group_hovered = group_hitbox_id.is_hovered(window);

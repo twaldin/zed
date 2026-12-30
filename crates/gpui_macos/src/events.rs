@@ -352,6 +352,10 @@ fn parse_keystroke(native_event: &NSEvent) -> Keystroke {
         let characters: *mut AnyObject = msg_send![native_event, charactersIgnoringModifiers];
         characters.to_str().to_string()
     };
+    let typed = unsafe {
+        let typed: *mut AnyObject = msg_send![native_event, characters];
+        typed.to_str().to_string()
+    };
     let mut key_char = None;
     let first_char = characters.chars().next().map(|ch| u32::from(ch as u16));
     let modifiers = native_event.modifierFlags();
@@ -364,8 +368,16 @@ fn parse_keystroke(native_event: &NSEvent) -> Keystroke {
         && first_char
             .is_none_or(|ch| !(NSUpArrowFunctionKey..=NSModeSwitchFunctionKey).contains(&ch));
 
+    // Another app can send text, as dictation and text expanders do. Such an event has the text, and
+    // key code 0, which is also that of a letter.
+    let text_sent = native_event.keyCode() == 0 && !control && !command && !function;
+
     #[allow(non_upper_case_globals)]
     let key = match first_char {
+        _ if text_sent && typed.chars().nth(1).is_some() => {
+            key_char = Some(typed.clone());
+            typed.to_lowercase()
+        }
         Some(SPACE_KEY) => {
             key_char = Some(" ".to_string());
             "space".to_string()
@@ -472,7 +484,15 @@ fn parse_keystroke(native_event: &NSEvent) -> Keystroke {
                     mods |= OPTION_MOD;
                 }
 
-                key_char = Some(chars_for_modified_key(native_event.keyCode(), mods));
+                let text = chars_for_modified_key(native_event.keyCode(), mods);
+                let other_text = !typed.is_empty() && typed != text;
+                if text_sent && other_text {
+                    chars_ignoring_modifiers = typed.to_lowercase();
+                    chars_with_shift = chars_ignoring_modifiers.clone();
+                }
+                // The layout is asked without Caps Lock.
+                let caps_lock = modifiers.contains(NSEventModifierFlags::CapsLock);
+                key_char = Some(if other_text && (text_sent || caps_lock) { typed } else { text });
             }
 
             if shift

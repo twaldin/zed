@@ -376,7 +376,8 @@ fn parse_keystroke(native_event: &NSEvent) -> Keystroke {
     let key = match first_char {
         _ if text_sent && typed.chars().nth(1).is_some() => {
             key_char = Some(typed.clone());
-            typed.to_lowercase()
+            // Not the text itself, which can be the name of a key, such as "enter".
+            "text".to_string()
         }
         Some(SPACE_KEY) => {
             key_char = Some(" ".to_string());
